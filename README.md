@@ -9,7 +9,7 @@ Multi-architecture (`linux/amd64` and `linux/arm64`) container images designed t
 Published to both **GitHub Container Registry** and **Docker Hub**:
 
 - `ghcr.io/anclp/blood:<tag>`
-- `anclp/blood:<tag>`
+- `devjayaditya/blood:<tag>`
 
 | Tag | Target | Contents |
 | --- | --- | --- |
@@ -94,7 +94,7 @@ docker run --rm -v "$PWD:/app" -w /app ghcr.io/anclp/blood:latest \
 ## Publishing Setup (Maintainers)
 
 1. **GHCR (`ghcr.io/anclp/blood`):** Works automatically via `GITHUB_TOKEN` (`packages: write`).
-2. **Docker Hub (`anclp/blood`):** Add `DOCKERHUB_TOKEN` in **Settings -> Secrets and variables -> Actions** (and optionally `DOCKERHUB_USERNAME` variable, defaulting to `anclp`). Without `DOCKERHUB_TOKEN`, the workflow still builds and publishes to GHCR.
+2. **Docker Hub (`devjayaditya/blood`):** Add `DOCKERHUB_TOKEN` in **Settings -> Secrets and variables -> Actions** (and optionally `DOCKERHUB_USERNAME` variable, defaulting to `devjayaditya`). Without `DOCKERHUB_TOKEN`, the workflow still builds and publishes to GHCR.
 3. **Triggering builds:** Runs on pushes to `main`, `v*` tags, pull requests (smoke test only), weekly cron (`0 0 * * 0`), or manual `workflow_dispatch`.
 
 ## Upstream & License
