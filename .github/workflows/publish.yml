@@ -89,7 +89,8 @@ jobs:
           mkdir -p /tmp/blood-out
           docker run --rm -v /tmp/blood-out:/out blood-test:sdk sh -ec '
             clang --version
-            lld --version
+            ld.lld --version
+            wasm-ld --version
             blood --version
             cd /tmp
             blood new hello
