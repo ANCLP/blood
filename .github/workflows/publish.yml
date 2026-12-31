@@ -1,0 +1,198 @@
+name: Build and Publish Blood Docker Images
+
+on:
+  push:
+    branches: ["main"]
+    tags: ["v*"]
+  pull_request:
+    branches: ["main"]
+  schedule:
+    # Rebuild weekly to pick up upstream Blood and Debian security updates
+    - cron: "0 0 * * 0"
+  workflow_dispatch:
+    inputs:
+      blood_version:
+        description: "Blood version to install (e.g. 0.0.28). Leave empty for latest upstream release."
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  resolve-version:
+    runs-on: ubuntu-latest
+    outputs:
+      blood_version: ${{ steps.resolve.outputs.blood_version }}
+      ghcr_repo: ${{ steps.resolve.outputs.ghcr_repo }}
+    steps:
+      - name: Resolve upstream Blood version and lowercase GHCR owner
+        id: resolve
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_VERSION: ${{ inputs.blood_version }}
+        run: |
+          set -euo pipefail
+          owner=$(printf '%s' "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
+          echo "ghcr_repo=ghcr.io/${owner}/blood" >> "$GITHUB_OUTPUT"
+
+          if [ -n "${INPUT_VERSION}" ]; then
+            ver="${INPUT_VERSION#v}"
+          else
+            tag=$(curl -fsSL \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/anomalyco/blood/releases/latest" \
+              | jq -r '.tag_name')
+            if [ -z "${tag}" ] || [ "${tag}" = "null" ]; then
+              echo "Failed to resolve latest anomalyco/blood release" >&2
+              exit 1
+            fi
+            ver="${tag#v}"
+          fi
+
+          echo "Resolved Blood version: ${ver}"
+          echo "blood_version=${ver}" >> "$GITHUB_OUTPUT"
+
+  smoke-test:
+    needs: resolve-version
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build local sdk image for smoke test
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: sdk
+          load: true
+          tags: blood-test:sdk
+          build-args: |
+            BLOOD_VERSION=${{ needs.resolve-version.outputs.blood_version }}
+
+      - name: Build local runtime image for smoke test
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: runtime
+          load: true
+          tags: blood-test:runtime
+
+      - name: Run Blood check, test, glibc build, and musl build
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/blood-out
+          docker run --rm -v /tmp/blood-out:/out blood-test:sdk sh -ec '
+            clang --version
+            lld --version
+            blood --version
+            cd /tmp
+            blood new hello
+            cd hello
+            blood check
+            blood test
+            blood build --release -o /out/hello-glibc
+            blood build --release --target x86_64-unknown-linux-musl -o /out/hello-musl
+          '
+          echo "=== Verifying glibc binary in runtime image ==="
+          docker run --rm -v /tmp/blood-out:/app:ro blood-test:runtime /app/hello-glibc
+          echo "=== Verifying static musl binary in alpine ==="
+          docker run --rm -v /tmp/blood-out:/app:ro alpine:3.21 /app/hello-musl
+
+  publish:
+    needs: [resolve-version, smoke-test]
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry (GHCR)
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Log in to Docker Hub (when DOCKERHUB_TOKEN is configured)
+        if: ${{ secrets.DOCKERHUB_TOKEN != '' }}
+        uses: docker/login-action@v3
+        with:
+          username: ${{ vars.DOCKERHUB_USERNAME || 'anclp' }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Determine target image repositories
+        id: registries
+        env:
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+          DOCKERHUB_USER: ${{ vars.DOCKERHUB_USERNAME || 'anclp' }}
+          GHCR_REPO: ${{ needs.resolve-version.outputs.ghcr_repo }}
+        run: |
+          set -euo pipefail
+          {
+            echo "images<<EOF"
+            echo "${GHCR_REPO}"
+            if [ -n "${DOCKERHUB_TOKEN}" ]; then
+              echo "docker.io/${DOCKERHUB_USER}/blood"
+            fi
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Extract metadata for SDK image
+        id: meta-sdk
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ steps.registries.outputs.images }}
+          tags: |
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=raw,value=sdk
+            type=raw,value=${{ needs.resolve-version.outputs.blood_version }}
+            type=semver,pattern={{version}}
+            type=ref,event=branch
+
+      - name: Extract metadata for runtime image
+        id: meta-runtime
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ steps.registries.outputs.images }}
+          tags: |
+            type=raw,value=runtime
+            type=raw,value=${{ needs.resolve-version.outputs.blood_version }}-runtime
+            type=semver,pattern={{version}}-runtime
+
+      - name: Build and push multi-arch SDK image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: sdk
+          platforms: linux/amd64,linux/arm64
+          push: true
+          build-args: |
+            BLOOD_VERSION=${{ needs.resolve-version.outputs.blood_version }}
+          tags: ${{ steps.meta-sdk.outputs.tags }}
+          labels: ${{ steps.meta-sdk.outputs.labels }}
+          cache-from: type=gha,scope=sdk
+          cache-to: type=gha,mode=max,scope=sdk
+
+      - name: Build and push multi-arch runtime image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: runtime
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta-runtime.outputs.tags }}
+          labels: ${{ steps.meta-runtime.outputs.labels }}
+          cache-from: type=gha,scope=runtime
+          cache-to: type=gha,mode=max,scope=runtime
